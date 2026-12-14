@@ -84,6 +84,9 @@ def handle_opus(item_data, path, browser, headless):
 
     attachment_path = os.path.join(path, f'receipt_{item_data["uuid"]}.pdf')
 
+    # Fail fast before touching OPUS: Kontroller would reject a missing/0 beløb anyway.
+    validate_beloeb(item_data)
+
     navigate_to_opus(browser)
 
     logger.info("Filling form ...")
@@ -104,6 +107,31 @@ def handle_opus(item_data, path, browser, headless):
     create_ticket(browser=browser)
 
     logger.info("Successfully created outlay ticket.")
+
+
+def validate_beloeb(item_data):
+    """
+    Raise a BusinessError if the item's beløb is missing or not above 0.
+
+    beloeb is stored as a Danish-formatted string (e.g. "123,5"). A value that
+    can't be parsed is left for OPUS' own Kontroller to judge.
+    """
+    beloeb = item_data.get("beloeb")
+
+    if beloeb is None or str(beloeb).strip().lower() in ("", "nan", "none"):
+        raise BusinessError("Beløb mangler på item - bilaget kan ikke oprettes.")
+
+    try:
+        amount = float(str(beloeb).strip().replace(".", "").replace(",", "."))
+
+    except ValueError:
+        logger.warning("Could not parse beløb %r, leaving the check to OPUS.", beloeb)
+
+        return
+
+    if amount <= 0:
+        raise BusinessError(
+            f"Beløb på item er {beloeb!r} - bilaget kan ikke oprettes med et beløb på 0 eller derunder.")
 
 
 def navigate_to_bilag_og_fakturaer(browser):
@@ -573,6 +601,10 @@ def fill_out_form_and_control(browser, item_data):
         if driver.find_elements(By.XPATH, "//*[contains(text(), 'allerede er registr')]"):
             return "duplicate"
 
+        # Shown when the beløb is missing/0 (e.g. the manual check did not set it).
+        if driver.find_elements(By.XPATH, "//*[contains(text(), 'mangler opl. om beløb')]"):
+            return "missing_beloeb"
+
         return False
 
     try:
@@ -585,6 +617,12 @@ def fill_out_form_and_control(browser, item_data):
         # Not retryable: the reference/citizen combination already exists in OPUS.
         raise BusinessError(
             "Udgiftsbilag kunne ikke kontrolleres - bilaget er allerede registreret (duplikat).")
+
+    if result == "missing_beloeb":
+        # Not retryable: the beløb on the item is missing/0, so it must be fixed manually.
+        raise BusinessError(
+            f"Udgiftsbilag kunne ikke kontrolleres - der mangler oplysninger om beløb "
+            f"(beløb på item: {item_data.get('beloeb')!r}).")
 
     logger.info("\nbilag er kontrolleret ok\n")
 
